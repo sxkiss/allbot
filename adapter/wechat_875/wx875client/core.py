@@ -3450,15 +3450,66 @@ class WechatAPIClient(WechatAPIClientBase):
             params = {protocol875.AUTH_QUERY_KEY_875: key} if key else {}
             headers = {protocol875.AUTH_HEADER_KEY_875: key} if key else {}
             url = endpoint if endpoint.startswith(("http://", "https://")) else f"{self.base_url}{endpoint}"
+
+            # 视频等大文件网关以 section 分片返回：body 自带 data_len(总长) 与
+            # section{data_len,start_pos}。必须循环拉完所有分片再拼接，否则只拿到
+            # 第一片（80KB）导致 mp4 损坏、无画面。无 section/data_len 时保持单次。
+            total = 0
+            section = body.get("section") if isinstance(body.get("section"), dict) else {}
+            try:
+                total = int(body.get("data_len") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            chunk = 0
+            start = 0
+            try:
+                chunk = int(section.get("data_len") or 0)
+                start = int(section.get("start_pos") or 0)
+            except (TypeError, ValueError):
+                chunk = 0
+                start = 0
+
+            chunks: list = []
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=body, params=params,
-                                        headers=headers or None, timeout=30) as resp:
-                    ctype = resp.headers.get("Content-Type", "")
-                    if "json" in ctype:
-                        payload = await resp.json(content_type=None)
-                        return self._extract_base64_from_payload(payload) or ""
-                    raw = await resp.read()
-                    return base64.b64encode(raw).decode() if raw else ""
+                while True:
+                    part = dict(body)
+                    if chunk:
+                        part["section"] = {"data_len": chunk, "start_pos": start}
+                    async with session.post(url, json=part, params=params,
+                                            headers=headers or None, timeout=60) as resp:
+                        ctype = resp.headers.get("Content-Type", "")
+                        if "json" in ctype:
+                            payload = await resp.json(content_type=None)
+                            piece = self._extract_base64_from_payload(payload) or ""
+                        else:
+                            raw = await resp.read()
+                            piece = base64.b64encode(raw).decode() if raw else ""
+                    if not piece:
+                        logger.info("[WechatAPIClient] ctx分片 end start={} pieces={}", start, len(chunks))
+                        break
+                    chunks.append(piece)
+                    try:
+                        _pb = len(base64.b64decode(piece))
+                    except Exception:
+                        _pb = len(piece) * 3 // 4
+                    logger.info("[WechatAPIClient] ctx分片 start={} b64len={} bytes={} total={}", start, len(piece), _pb, total)
+                    if not chunk or not total:
+                        break
+                    # 关键：按网关「实际返回字节数」递增 start_pos，而不是按请求的
+                    # section.data_len（1MB）。875 网关单片实际只给 60KB，按 1MB
+                    # 跳会在片间留下巨大空洞 → 拼出损坏视频。
+                    try:
+                        piece_bytes = len(base64.b64decode(piece))
+                    except Exception:
+                        piece_bytes = len(piece) * 3 // 4
+                    if not piece_bytes:
+                        break
+                    start += piece_bytes
+                    if start >= total:
+                        break
+            if not chunks:
+                return ""
+            return "".join(chunks)
         except Exception as exc:
             logger.debug("[WechatAPIClient] context 下载失败 kind={} err={}", kind, exc)
             return ""
