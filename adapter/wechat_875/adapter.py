@@ -48,6 +48,57 @@ def _w875_msg_keys(raw):
     )
 
 
+def w875_is_video_original(raw):
+    """判定 875 原始包是否为「视频消息」。
+
+    875 协议把视频也标成 kind=image/type=3，xml_fields 里没有 869 的
+    cdnvideourl/playlength，只有 cdnmidimgurl+length，导致引用时被误判成
+    图片、只下载到缩略图（60KB）而非完整视频（数 MB）。视频独有关系：
+    image.hevc_middle_data_len > 0，或 image.data_len 远大于 thumbnail.data_len。
+    """
+    if not isinstance(raw, dict) or raw.get("type") != 3:
+        return False
+    im = raw.get("image") if isinstance(raw.get("image"), dict) else {}
+    if not im:
+        return False
+    try:
+        hevc = int(im.get("hevc_middle_data_len") or 0)
+    except (TypeError, ValueError):
+        hevc = 0
+    if hevc > 0:
+        return True
+    try:
+        total = int(im.get("data_len") or 0)
+        thumb = int((im.get("thumbnail") or {}).get("data_len") or 0)
+    except (TypeError, ValueError):
+        return False
+    return total > 0 and thumb > 0 and total >= thumb * 3
+
+
+def w875_register_ref_media_context(adapter, orig, svr_id):
+    """把被引用原消息(orig)自带的 download_context 注册进框架共享表。
+
+    875 把「引用」与「被引用原消息」拆成两条消息，原消息更早到达。若 allbot
+    在两者之间重启，原消息注册的内存 context 就丢了，引用消息按 svr_id 取回
+    orig 后必须重新注册，否则 download_video 只拿到 80KB 第一片或无 context。
+    key 用 svr_id（插件下载时传的 NewMsgId），body 保留网关原始参数。
+    """
+    if not isinstance(orig, dict) or not svr_id:
+        return
+    try:
+        from utils.message_normalizer import media_context_registry
+    except Exception:
+        return
+    for kind in ("video", "voice", "file", "image", "emoji"):
+        node = orig.get(kind)
+        if not isinstance(node, dict):
+            continue
+        ctx = node.get("download_context")
+        if isinstance(ctx, dict) and ctx.get("endpoint"):
+            c = dict(ctx)
+            media_context_registry.register(svr_id, kind, c)
+
+
 def w875_make_media_inner_xml(raw):
     """从原消息 xml_fields 拼媒体内层 XML（框架 type=3/43 需 aeskey/cdn）。"""
     xf = raw.get("xml_fields") if isinstance(raw.get("xml_fields"), dict) else {}
@@ -57,7 +108,12 @@ def w875_make_media_inner_xml(raw):
         "cdnmidimgurl", "cdnbigimgurl", "cdnvideourl", "cdnthumburl", "cdnattachurl"))
     if not (xf.get("aeskey") and has_cdn):
         return ""
-    tag = "videomsg" if (xf.get("cdnvideourl") or xf.get("playlength")) else "img"
+    tag = "videomsg" if (xf.get("cdnvideourl") or xf.get("playlength") or w875_is_video_original(raw)) else "img"
+    # 875 视频的 cdnmidimgurl 即完整视频的 file_no，框架 t=43 只认 cdnvideourl，
+    # 补一个同值属性，确保框架/插件两条下载路都能拿到 URL。
+    xf = dict(xf)
+    if tag == "videomsg" and not xf.get("cdnvideourl") and xf.get("cdnmidimgurl"):
+        xf["cdnvideourl"] = xf["cdnmidimgurl"]
     attrs = " ".join(
         '%s="%s"' % (k, v)
         for k, v in xf.items()
@@ -914,16 +970,23 @@ class Wechat875Adapter:
                 _ref_type = str(_ref.get("msg_type") or 1)
                 _svrid = _ref.get("svr_id") or _ref.get("new_msg_id") or ""
                 _inner = _ref.get("content")
+                _svr = str(_ref.get("svr_id") or _ref.get("new_msg_id") or "")
+                # 按 svr_id 从 Redis 取回被引用原消息（无条件）：
+                # - 类型纠正：875 把视频引用 msg_type 标成 3（图片），若原包其实
+                #   是视频则纠正为 43，让插件走 download_video 拿完整视频。
+                # - context 重注册：allbot 重启后原消息注册的内存 context 丢失，
+                #   引用消息必须重新注册，否则 download_video 只拿第一片/无 context。
+                # 这两步不依赖 _inner，媒体引用 content 非空时也必须执行。
+                _orig = w875_cache_get_raw(
+                    getattr(self, "_redis", None), self._cache_prefix, _svr)
+                if _ref_type == "3" and _orig and w875_is_video_original(_orig):
+                    _ref_type = "43"
+                if _orig:
+                    w875_register_ref_media_context(self, _orig, _svr)
                 if not _inner:
-                    # reference 无 content 时，被引用原文在「更早到达的另一条
-                    # 原消息」里。按 svr_id 从 Redis 取回原包现算（不落文件）：
-                    # - 文本引用(1)：取原消息 content 纯文本，绝不塞 <msg></msg>
-                    #   （否则下游把引用识别成 [媒体]）
-                    # - 媒体引用(其它)：用原消息 xml_fields 拼 <msg><img.../>
-                    #   框架 type=3/43 才能 re.search 出 aeskey/cdn 下载。
-                    _svr = str(_ref.get("svr_id") or _ref.get("new_msg_id") or "")
-                    _orig = w875_cache_get_raw(
-                        getattr(self, "_redis", None), self._cache_prefix, _svr)
+                    # 按被引用消息类型从原包现算 inner XML（框架 type=3/43 需凭据）：
+                    # - 文本引用(1)：取纯文本，绝不塞 <msg></msg>（避免误判媒体）
+                    # - 媒体引用(其它)：用 xml_fields 拼 <msg><img|videomsg .../></msg>
                     if _ref_type == "1":
                         _inner = w875_make_text_inner(_orig) or " "
                     else:
