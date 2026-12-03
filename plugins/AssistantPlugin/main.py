@@ -1821,8 +1821,10 @@ class AssistantPlugin(PluginBase):
             # 完成提示属于「状态提示」：disable-ai-reply=true 的语义是
             # 「只发状态提示和错误，不发送 AI 正文」，因此这里不受该开关抑制，
             # 与 ⏳ 工作中 提示保持一致（否则用户只见进行中、永远看不到结束）。
+            # 完成提示属于工作状态反馈，与 ⏳ 工作中 提示共用 tool_feedback_enable：
+            # 关闭反馈（tool-feedback-enable=false）时连完成提示一起静默。
             # 用 sent_anything 标志判断（不能依赖 accumulated，它在发送 chunk 后已清空）
-            if state.get("sent_anything"):
+            if state.get("sent_anything") and self.tool_feedback_enable:
                 elapsed_s = int(time.monotonic() - _chat_start_ts)
                 if elapsed_s >= 60:
                     duration = f"{elapsed_s // 60}分{elapsed_s % 60}秒"

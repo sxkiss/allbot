@@ -258,7 +258,14 @@ class MessageNormalizer:
                 actual = actual or prefix_wxid
             # 无前缀：保留已有 SenderWxid（适配器已算好），缺失才回退机器人号
             sender = sender or bot_wxid
-            actual = actual or bot_wxid
+            # ActualUserWxid 是「同一个人跨消息类型的一致标识」，必须与 SenderWxid 同源。
+            # 不能回退到 bot_wxid：875 引用消息(MsgType=49) 的 Content 是纯 appmsg XML、
+            # 没有 "wxid:\n" 群前缀，适配器已算好 SenderWxid=真人，但 Actual 此前没人填
+            # → 回退成框架全局 bot 号 → AssistantPlugin._build_route 优先取 ActualUserWxid
+            # → 同一人的普通文本(session 用真人号)与引用消息(session 用 bot 号)被劈成两个会话。
+            # 对 869 逐值等价：无前缀且 sender 缺失时 sender 已回退为 bot_wxid，actual=sender
+            # 仍是 bot_wxid；带前缀时 sender=actual=prefix_wxid，两版一致。
+            actual = actual or sender
         else:
             # 私聊：优先适配器给出的真实发送者；875 outgoing 用 sender_id
             sender = (sid if direction == "outgoing" and sid else sender) or from_wxid
