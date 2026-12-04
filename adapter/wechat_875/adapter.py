@@ -122,6 +122,73 @@ def w875_make_media_inner_xml(raw):
     return "<msg><%s %s /></msg>" % (tag, attrs)
 
 
+def w875_make_app_inner_xml(raw):
+    """把应用/链接类原消息（msg_type=49）拼成 <msg><appmsg>…</appmsg></msg>。
+
+    信息取自 raw['app']（category/title/description/url/finder_feed）。
+    - 公众号/外链（category=link）：url 为网页地址，type=5。
+    - 视频号（category=finder_video）：无网页 url，直链/封面在
+      app.finder_feed.media[0]，type=51，sourcedisplayname 为视频号名。
+    """
+    if not isinstance(raw, dict):
+        return ""
+    app = raw.get("app") if isinstance(raw.get("app"), dict) else {}
+    xf = raw.get("xml_fields") if isinstance(raw.get("xml_fields"), dict) else {}
+    title = str(app.get("title") or xf.get("title") or "").strip()
+    url = str(app.get("url") or xf.get("url") or "").strip()
+    des = str(app.get("description") or xf.get("des") or "").strip()
+    category = str(app.get("category") or "").lower()
+
+    ff = app.get("finder_feed") if isinstance(app.get("finder_feed"), dict) else {}
+    is_finder = category == "finder_video" or bool(ff) or str(xf.get("type") or "") == "51"
+    app_type = 51 if is_finder else 5
+    src_name = ""
+    thumb = str(xf.get("cdnthumburl") or "")
+    if is_finder:
+        # 视频号：视频直链 + 封面 + 时长 + 视频号名
+        media = (ff.get("media") or [{}])
+        m0 = media[0] if isinstance(media, list) and media else {}
+        if isinstance(m0, dict):
+            url = url or str(m0.get("url") or "")
+            thumb = thumb or str(m0.get("cover_url") or m0.get("thumb_url") or "")
+        src_name = str(ff.get("nickname") or "")
+        if not des and src_name:
+            des = src_name
+    # 至少要 title 或 url 才算有效应用消息；否则交给媒体分支兜底
+    if not (title or url):
+        return ""
+    esc = lambda v: html.escape(str(v or ""), quote=True)
+    thumb = esc(thumb)
+    return (
+        "<msg><appmsg appid=\"\" sdkver=\"0\">"
+        f"<title>{esc(title)}</title>"
+        f"<des>{esc(des)}</des>"
+        f"<type>{app_type}</type>"
+        f"<url>{esc(url)}</url>"
+        + (f"<thumburl>{thumb}</thumburl>" if thumb else "")
+        + (f"<sourcedisplayname>{esc(src_name)}</sourcedisplayname>" if src_name else "")
+        + f"<showtype>0</showtype>"
+        f"<category>{esc(category)}</category>"
+        "</appmsg></msg>"
+    )
+
+
+def w875_is_link_app(raw):
+    """原消息是否为链接/应用类（应拼 appmsg 而非 img）。"""
+    if not isinstance(raw, dict):
+        return False
+    app = raw.get("app") if isinstance(raw.get("app"), dict) else {}
+    if str(app.get("category") or "").lower() in ("link", "app", "file", "miniprogram"):
+        return True
+    if app.get("url") or app.get("title"):
+        return True
+    xf = raw.get("xml_fields") if isinstance(raw.get("xml_fields"), dict) else {}
+    # 有 appmsg 特征（des/title 且无 aeskey+cdn 的媒体特征）
+    if (xf.get("title") or xf.get("des")) and not xf.get("aeskey"):
+        return True
+    return False
+
+
 def w875_make_text_inner(raw):
     """被引用原消息是纯文本时返回其正文（供 refermsg.content 用）。"""
     c = raw.get("content")
@@ -983,14 +1050,19 @@ class Wechat875Adapter:
                     _ref_type = "43"
                 if _orig:
                     w875_register_ref_media_context(self, _orig, _svr)
-                if not _inner:
-                    # 按被引用消息类型从原包现算 inner XML（框架 type=3/43 需凭据）：
-                    # - 文本引用(1)：取纯文本，绝不塞 <msg></msg>（避免误判媒体）
-                    # - 媒体引用(其它)：用 xml_fields 拼 <msg><img|videomsg .../></msg>
-                    if _ref_type == "1":
-                        _inner = w875_make_text_inner(_orig) or " "
-                    else:
-                        _inner = w875_make_media_inner_xml(_orig) or "<msg></msg>"
+                if _ref_type == "1":
+                    # 文本引用：reference.content 可能被截断，优先用原消息缓存里的完整正文，
+                    # 取较长者；缓存缺失时回退 reference.content。
+                    _full = w875_make_text_inner(_orig)
+                    if _full and len(_full) > len(_inner or ""):
+                        _inner = _full
+                    _inner = _inner or " "
+                elif _ref_type == "49" or w875_is_link_app(_orig):
+                    # 链接/应用类引用：拼 appmsg XML，供框架解析 title/des/url。
+                    _inner = w875_make_app_inner_xml(_orig) or _inner or "<msg></msg>"
+                elif not _inner:
+                    # 媒体引用：用 xml_fields 拼 <msg><img|videomsg .../></msg>
+                    _inner = w875_make_media_inner_xml(_orig) or "<msg></msg>"
                 # 本条正文只认协议给的权威字段 app.title / xml_fields.title
                 # （= 原始 appmsg 的 <title>）。content 是网关拼的摘要副本，
                 # 正常时与 title 相等；协议偶发丢掉本次正文时，会把摘要回填成
