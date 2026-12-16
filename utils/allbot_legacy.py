@@ -66,6 +66,27 @@ class AllBot:
             return True
         return False
 
+    @staticmethod
+    def _is_quote_media(message: Dict[str, Any]) -> bool:
+        """图片/文件下载门控：仅引用上下文才需要框架侧预下载落盘。
+
+        判定依据（与 _is_quote_video 同思路）：
+        - 消息本身带 Quote（引用了别的消息，插件可能要取被引媒体）
+        - Content 含 refermsg
+        - 875 适配器标记的 reference
+        注意：被引用的图片/文件本体走 process_quote_message 分发，
+        这里门控的是 MsgType=3/49(文件) 的"原始消息"是否预下载。
+        """
+        if message.get("Quote"):
+            return True
+        if "<refermsg" in str(message.get("Content") or ""):
+            return True
+        extra = message.get("Extra")
+        w875 = extra.get("wechat875") if isinstance(extra, dict) else None
+        if isinstance(w875, dict) and w875.get("reference"):
+            return True
+        return False
+
     def __init__(self, bot_client: WechatAPIClient):
         self.bot = bot_client
         self.wxid = None
@@ -109,6 +130,13 @@ class AllBot:
 
         self.ignore_protection = allbot_config.get(
             "ignore-protection", False
+        )
+
+        # 媒体预下载开关（2026-12-16）：普通图片/文件消息不再无条件下载落盘，
+        # 仅引用场景（插件触发引用消息需要上下文）才预下载。
+        # true = 旧行为（全部下载）；false/缺省 = 按需下载（省资源默认）。
+        self.media_prewrite_enabled = bool(
+            allbot_config.get("media-prewrite-enabled", False)
         )
 
         # 读取群聊唤醒词配置
@@ -800,12 +828,32 @@ class AllBot:
             is_group=message["IsGroup"],
         )
 
-        # 图片凭据（aeskey/cdnmidimgurl/ImageMD5）已由 MessageNormalizer
-        # 从 <msg><img> 一次解析产出，不再二次解析。
+        # 门控（2026-12-16）：普通图片消息不再无条件下载+落盘（浪费带宽/磁盘/风控额度）。
+        # CDN 凭据（aeskey/cdnmidimgurl/ImageMD5）保留在消息里，插件需要时按需
+        # get_msg_image(aeskey, cdnmidimgurl) 下载。
+        # 仅当开启 media-prewrite-enabled 或引用场景（引用图片需要 files/md5 回查）
+        # 才走旧下载+落盘逻辑。
+        # getattr 兜底：新包装类(utils/allbot/core.py)不经过 legacy __init__，
+        # __dict__ 共享时可能没有该属性，缺省按需模式。
         aeskey = message.get("aeskey")
         cdnmidimgurl = message.get("cdnmidimgurl")
         md5 = message.get("ImageMD5")
+        if not getattr(self, "media_prewrite_enabled", False) and not self._is_quote_media(message):
+            logger.debug(
+                "普通图片消息跳过框架侧下载(按需模式): MsgId={} md5={}",
+                message.get("MsgId", ""),
+                md5,
+            )
+            self._sync_resource_media(message)
+            self._ensure_image_xml(message)
+            if self.ignore_check(message["FromWxid"], message["SenderWxid"]):
+                if self.ignore_protection or not protector.check(14400):
+                    await EventManager.emit("image_message", self.bot, message)
+                else:
+                    logger.warning("风控保护: 新设备登录后4小时内请挂机")
+            return
 
+        # 以下为旧路径：预下载开启或引用场景，保持原有行为
         # 如果适配器提供了本地缓存路径，优先建立 files 映射，方便后续引用
         self._sync_resource_media(message)
         self._ensure_image_xml(message)
@@ -1464,10 +1512,18 @@ class AllBot:
             is_group=message["IsGroup"],
         )
 
-        message["File"] = await self._resolve_media_client(message).download_attach(
-            attach_id, msg_id=message.get("MsgId") or message.get("NewMsgId")
-        )
-
+        # 门控（2026-12-16）：普通文件消息不再无条件下载（大文件浪费带宽/磁盘）。
+        # AttachId/Filename 保留在消息里，插件需要时按需 download_attach。
+        if getattr(self, "media_prewrite_enabled", False) or self._is_quote_media(message):
+            message["File"] = await self._resolve_media_client(message).download_attach(
+                attach_id, msg_id=message.get("MsgId") or message.get("NewMsgId")
+            )
+        else:
+            logger.debug(
+                "普通文件消息跳过框架侧下载(按需模式): MsgId={} {}",
+                message.get("MsgId", ""),
+                filename,
+            )
         if self.ignore_check(message["FromWxid"], message["SenderWxid"]):
             if self.ignore_protection or not protector.check(14400):
                 await EventManager.emit("file_message", self.bot, message)
