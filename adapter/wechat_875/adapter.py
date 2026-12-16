@@ -142,6 +142,27 @@ def w875_make_app_inner_xml(raw):
     ff = app.get("finder_feed") if isinstance(app.get("finder_feed"), dict) else {}
     is_finder = category == "finder_video" or bool(ff) or str(xf.get("type") or "") == "51"
     app_type = 51 if is_finder else 5
+    # 文件类引用（原消息 type=6/74 且带 attachid）：必须把 appattach 带进
+    # refermsg 的 appmsg，否则框架 _build_quote_from_content 解析出的
+    # Quote.appattach 全空，AssistantPlugin 拿不到 attachid/aeskey → 引用文件无附件。
+    _fid = str(xf.get("attachid") or app.get("attach_id") or "").strip()
+    _ftype = str(xf.get("type") or "").strip()
+    _ffile = app.get("file") if isinstance(app.get("file"), dict) else {}
+    is_file_ref = (category == "file" or _ftype in ("6", "74")) and bool(_fid)
+    attach_xml = ""
+    if is_file_ref:
+        app_type = 6
+        def _ftag(k, v):
+            return f"<{k}>{html.escape(str(v), quote=True)}</{k}>" if v not in (None, "", 0) else ""
+        attach_xml = (
+            "<appattach>"
+            + _ftag("totallen", xf.get("totallen") or _ffile.get("data_len") or "")
+            + _ftag("attachid", _fid)
+            + _ftag("fileext", xf.get("fileext") or app.get("file_extension") or "")
+            + _ftag("cdnattachurl", xf.get("cdnattachurl") or "")
+            + _ftag("aeskey", xf.get("aeskey") or "")
+            + "</appattach>"
+        )
     src_name = ""
     thumb = str(xf.get("cdnthumburl") or "")
     if is_finder:
@@ -155,21 +176,38 @@ def w875_make_app_inner_xml(raw):
         if not des and src_name:
             des = src_name
     # 至少要 title 或 url 才算有效应用消息；否则交给媒体分支兜底
-    if not (title or url):
+    # （文件类引用即使缺 title/url 也保留，靠 appattach 下载）
+    if not (title or url) and not is_file_ref:
         return ""
     esc = lambda v: html.escape(str(v or ""), quote=True)
     thumb = esc(thumb)
+    # 文件类引用：把文件名（title）和扩展名作为 <appmsg> 属性输出，
+    # 插件 AssistantPlugin._quote_file_name 靠 title="..." 属性正则提取文件名。
+    # 同时【不输出 <title> 元素】：否则框架 _build_quote_from_content mtype=49
+    # 会把 Quote.Content 填成文件名纯文本，插件 quote_xml 优先取 Content →
+    # 拿到纯文本、属性正则失效。去掉元素后 Content 为空，插件回退取小写
+    # content（完整 inner XML，带属性）→ 属性正则提取出完整文件名。
+    # 链接/视频号引用（非 is_file_ref）保持原样，继续输出 <title> 元素。
+    _app_attrs = ""
+    _title_elem = f"<title>{esc(title)}</title>"
+    if is_file_ref:
+        _app_attrs = (
+            f' title="{html.escape(str(title), quote=True)}"'
+            f' fileext="{html.escape(str(xf.get("fileext") or app.get("file_extension") or ""), quote=True)}"'
+        )
+        _title_elem = ""
     return (
-        "<msg><appmsg appid=\"\" sdkver=\"0\">"
-        f"<title>{esc(title)}</title>"
-        f"<des>{esc(des)}</des>"
+        "<msg><appmsg appid=\"\" sdkver=\"0\"" + _app_attrs + ">"
+        + _title_elem
+        + f"<des>{esc(des)}</des>"
         f"<type>{app_type}</type>"
         f"<url>{esc(url)}</url>"
         + (f"<thumburl>{thumb}</thumburl>" if thumb else "")
         + (f"<sourcedisplayname>{esc(src_name)}</sourcedisplayname>" if src_name else "")
         + f"<showtype>0</showtype>"
         f"<category>{esc(category)}</category>"
-        "</appmsg></msg>"
+        + attach_xml
+        + "</appmsg></msg>"
     )
 
 

@@ -558,6 +558,40 @@ class MediaPipeline:
         
         return "application/octet-stream"
 
+    def _extract_image_cdn_info_from_xml(self, xml_text: str) -> Tuple[str, list]:
+        """从图片消息 XML 提取 CDN 凭据（aeskey + 候选 file_no 列表）。
+
+        框架按需模式下不再预下载普通图片，本方法供 _download_missing_media_payload
+        在触发转发时现取图片用（与 ClawPlugin 同名方法逻辑一致）。
+        """
+        raw = _safe_text(xml_text).strip()
+        if not raw:
+            return "", []
+        try:
+            unescaped = html.unescape(raw)
+            root = ET.fromstring(unescaped)
+            img = root.find("img")
+            if img is None:
+                return "", []
+            aeskey = (img.get("aeskey") or "").strip()
+            candidates = [
+                (img.get("cdnbigimgurl") or "").strip(),
+                (img.get("cdnmidimgurl") or "").strip(),
+                (img.get("cdnthumburl") or "").strip(),
+            ]
+            file_nos = [value for value in candidates if value]
+            return aeskey, file_nos
+        except Exception:
+            # 宽松正则兜底
+            aeskey_m = re.search(r'aeskey="([^"]+)"', raw)
+            aeskey = aeskey_m.group(1).strip() if aeskey_m else ""
+            file_nos = []
+            for attr in ("cdnbigimgurl", "cdnmidimgurl", "cdnthumburl"):
+                m = re.search(attr + r'="([^"]+)"', raw)
+                if m and m.group(1).strip():
+                    file_nos.append(m.group(1).strip())
+            return aeskey, file_nos
+
     def _extract_md5_from_img_xml(self, xml_text: str) -> str:
         """从 XML 中提取图片 MD5。"""
         raw = _safe_text(xml_text).strip()
@@ -661,6 +695,22 @@ class MediaPipeline:
     async def _download_missing_media_payload(self, bot: WechatAPIClient, message: dict) -> bytes:
         """通过 attach_id 下载缺失的文件。"""
         msg_type = int(message.get("MsgType") or 0)
+        # 图片按需下载（2026-12-16）：框架已不再预下载普通图片，触发时用 CDN 凭据现取
+        if msg_type == 3:
+            raw = _safe_text(message.get("Content")).strip()
+            aeskey, file_nos = self._extract_image_cdn_info_from_xml(raw) if hasattr(self, "_extract_image_cdn_info_from_xml") else ("", [])
+            if not aeskey or not file_nos:
+                return b""
+            for file_no in file_nos:
+                try:
+                    image_bytes = await bot.get_msg_image(aeskey, file_no)
+                except Exception:
+                    image_bytes = b""
+                if image_bytes:
+                    logger.info("[Hermes] 图片按需下载成功 msg_id={} bytes={}",
+                                _safe_text(message.get("MsgId")).strip(), len(image_bytes))
+                    return image_bytes
+            return b""
         if msg_type != 49:
             return b""
 
