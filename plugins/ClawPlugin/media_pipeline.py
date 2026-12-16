@@ -304,6 +304,22 @@ class MediaPipeline:
 
     async def _download_missing_media_payload(self, bot: WechatAPIClient, message: dict) -> bytes:
         msg_type = int(message.get("MsgType") or 0)
+        # 图片按需下载（2026-12-16）：框架已不再预下载普通图片，触发转发时用 CDN 凭据现取
+        if msg_type == 3:
+            raw = _safe_text(message.get("Content")).strip()
+            aeskey, file_nos = self._extract_image_cdn_info_from_xml(raw)
+            if not aeskey or not file_nos:
+                return b""
+            for file_no in file_nos:
+                try:
+                    image_bytes = await bot.get_msg_image(aeskey, file_no)
+                except Exception:
+                    image_bytes = b""
+                if image_bytes:
+                    logger.info("[Claw] 图片按需下载成功 msg_id={} bytes={}",
+                                _safe_text(message.get("MsgId")).strip(), len(image_bytes))
+                    return image_bytes
+            return b""
         if msg_type != 49:
             return b""
         file_meta = self._resolve_file_message_meta(message)
