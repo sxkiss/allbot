@@ -10,13 +10,14 @@ ENV IMAGEIO_FFMPEG_EXE=/usr/bin/ffmpeg
 # 更新软件源
 RUN sed -i 's@deb.debian.org@repo.huaweicloud.com@g' /etc/apt/sources.list.d/debian.sources
 
-# 安装系统依赖，减少镜像层数
+# 安装系统依赖：build-essential 为 ARM 上 psutil 等需编译的 Python 包提供 gcc
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     ffmpeg \
     redis-server \
     p7zip-full \
     curl \
+    build-essential \
     && if ! apt-get install -y --no-install-recommends unrar-free; then \
         apt-get install -y --no-install-recommends unrar || echo "无法安装unrar-free，继续安装"; \
     fi \
@@ -34,6 +35,10 @@ COPY redis.conf /etc/redis/redis.conf
 
 # 复制应用代码
 COPY . .
+
+# 【关键修复】构建阶段预装全部 Python 依赖（含 psutil 等需编译包），
+# 多架构镜像内已含对应架构的 wheel/编译产物，容器启动无需再 pip install。
+RUN pip install --no-cache-dir -r requirements.txt
 
 # 设置权限
 RUN chmod -R 755 /app \
