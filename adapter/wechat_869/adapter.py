@@ -140,6 +140,9 @@ class Wechat869Adapter:
         self._login_poll_interval = max(1.0, float(cfg.get("loginPollIntervalSec") or 2))
         self._login_ttl = max(60.0, float(cfg.get("loginQrTtlSec") or 240))
         self._login_devices = ["ipad", "mac"]
+        self._wakeup_locks: Dict[str, asyncio.Lock] = {}
+        self._wakeup_at: Dict[str, float] = {}
+        self._wakeup_cooldown = max(5.0, float(cfg.get("wakeupCooldownSec") or 30))
         self._accounts: List[_Account] = []
         self._build_accounts(cfg)
 
@@ -400,9 +403,11 @@ class Wechat869Adapter:
             self._logger.error(f"Redis 连接失败: {exc}")
             return
 
-        # 每账户检测在线态
+        # 每账户检测在线态（未在线先尝试免扫码唤醒，失败再等扫码）
         for account in self._accounts:
             account.online = await self._safe_is_logged_in(account)
+            if not account.online:
+                account.online = await self._try_wakeup_login(account, "启动检测未在线")
             if account.online:
                 self._logger.success("账户 {} 在线 wxid={}", account.key, getattr(account.client, "wxid", ""))
             else:
@@ -453,6 +458,78 @@ class Wechat869Adapter:
             account.last_error = str(exc)
             return False
 
+    async def _try_wakeup_login(self, account: _Account, reason: str = "") -> bool:
+        """掉线后尝试免扫码唤醒登录（WakeUpLogin），成功返回 True。
+
+        受冷却时间约束，避免 WS 5s 重连循环把唤醒接口打成风暴。
+        """
+        bot = account.client
+        if bot is None or not hasattr(bot, "try_wakeup_login"):
+            return False
+
+        lock = self._wakeup_locks.get(account.key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._wakeup_locks[account.key] = lock
+
+        async with lock:
+            # 已有登录态就不必唤醒
+            if await self._safe_is_logged_in(account):
+                return True
+
+            last = self._wakeup_at.get(account.key, 0.0)
+            if time.time() - last < self._wakeup_cooldown:
+                return False
+            self._wakeup_at[account.key] = time.time()
+
+            self._logger.info(
+                "869 账户 {} 尝试免扫码唤醒登录{}",
+                account.key, f"（{reason}）" if reason else "",
+            )
+            try:
+                # 唤醒成功后需在手机微信上点确认，给足等待窗口（24×5s=120s）
+                ok = bool(await bot.try_wakeup_login(attempts=24, interval_seconds=5.0))
+            except Exception as exc:
+                self._logger.warning("869 账户 {} 唤醒登录异常: {}", account.key, exc)
+                ok = False
+
+            if ok:
+                self._set_account_state(account, online=True, last_error="")
+                self._logger.success(
+                    "869 账户 {} 唤醒登录成功，wxid={}",
+                    account.key, getattr(bot, "wxid", ""),
+                )
+                try:
+                    if hasattr(bot, "get_profile"):
+                        await bot.get_profile()
+                except Exception:
+                    pass
+                try:
+                    from adapter.session_store import save_bot_session
+                    save_bot_session(bot, account.session_file)
+                except Exception:
+                    pass
+                try:
+                    from bot_core.status_manager import update_bot_status
+                    update_bot_status(
+                        "online",
+                        f"已登录：{getattr(bot, 'nickname', '') or ''}",
+                        {
+                            "protocol_version": "869",
+                            "wxid": getattr(bot, "wxid", "") or "",
+                            "nickname": getattr(bot, "nickname", "") or "",
+                        },
+                    )
+                except Exception:
+                    pass
+                self._connected = True
+                return True
+
+            self._logger.warning(
+                "869 账户 {} 免扫码唤醒未成功，需扫码登录", account.key
+            )
+            return False
+
     async def _process_ws_data(self, account: _Account, data: Any) -> None:
         from bot_core.message_listener import _process_ws_message
         try:
@@ -494,6 +571,11 @@ class Wechat869Adapter:
                 self._set_account_state(account, ws_connected=False, last_error=str(exc))
                 if not self._stop_event.is_set():
                     self._logger.warning("869 WS[{}] 断开: {}，{}s 后重连", account.key, exc, self.reconnect_interval)
+                    # 掉线（含 869 返回 HTTP 200/300 未登录）时先尝试免扫码唤醒
+                    try:
+                        await self._try_wakeup_login(account, "WS 断开")
+                    except Exception:
+                        pass
                     await asyncio.sleep(self.reconnect_interval)
 
     # ------------------------------------------------------------------
