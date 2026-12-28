@@ -438,6 +438,9 @@ class Wechat875Adapter:
         self._login_sessions: Dict[str, Dict[str, Any]] = {}
         self._verify_qr_cache: Dict[str, str] = {}  # verification_url -> base64 PNG（只留当前）
         self._heartbeat_kick_at: Dict[str, float] = {}  # wxid -> 上次补触发 AutoHeartBeat 的时间
+        self._awaken_locks: Dict[str, asyncio.Lock] = {}
+        self._awaken_at: Dict[str, float] = {}
+        self._awaken_cooldown = max(5.0, float(self.wx_cfg.get("awakenCooldownSec") or 30))
         self._login_lock = threading.RLock()
         self._login_poll_interval = max(1.0, float(self.wx_cfg.get("loginPollIntervalSec", 2)))
         self._login_ttl = max(60.0, float(self.wx_cfg.get("loginQrTtlSec", 240)))
@@ -667,6 +670,50 @@ class Wechat875Adapter:
             f"账户 {account.wxid} 设备码已按协议登录态校准: {old} -> {real}"
         )
 
+    async def _try_awaken_875(self, account: _Account, reason: str = "") -> bool:
+        """未登录时尝试免扫码唤醒（POST /api/Login/Awaken），成功返回 True。
+
+        受冷却时间约束，避免 worker 周期重试把唤醒接口打成风暴。
+        """
+        bot = account.client
+        if bot is None or not hasattr(bot, "awaken_875"):
+            return False
+
+        lock = self._awaken_locks.get(account.wxid or account.authcode)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._awaken_locks[account.wxid or account.authcode] = lock
+
+        async with lock:
+            akey = account.wxid or account.authcode
+            last = self._awaken_at.get(akey, 0.0)
+            if time.time() - last < self._awaken_cooldown:
+                return False
+            self._awaken_at[akey] = time.time()
+
+            self._logger.info(
+                f"账户 {account.wxid} 尝试免扫码唤醒登录{f'（{reason}）' if reason else ''}"
+            )
+            try:
+                ok = bool(await bot.awaken_875())
+            except Exception as exc:
+                self._logger.warning(f"账户 {account.wxid} 免扫码唤醒异常: {exc}")
+                ok = False
+            if ok:
+                try:
+                    status = await bot.get_login_status_875()
+                    account.online = bool(status.get("live", status.get("online")))
+                    if status.get("wxid"):
+                        account.wxid = str(status["wxid"])
+                        account.client.wxid = account.wxid
+                        self._clients_by_wxid[account.wxid] = account.client
+                except Exception:
+                    account.online = True
+                self._logger.success(f"账户 {account.wxid} 免扫码唤醒成功")
+            else:
+                self._logger.warning(f"账户 {account.wxid} 免扫码唤醒未成功，需扫码登录")
+            return ok
+
     async def _prepare_accounts(self) -> None:
         """校验每个账户登录态；未登录只记录日志，交由 worker 周期重试。"""
         for account in self._accounts:
@@ -695,9 +742,11 @@ class Wechat875Adapter:
                 except Exception as exc:
                     self._logger.debug(f"账户 {account.wxid} 开启自动心跳失败: {exc}")
             else:
-                self._logger.warning(
-                    f"账户 {account.wxid} 未登录: {status.get('message', 'unknown')}，将周期性重试"
-                )
+                # 未在线先尝试免扫码唤醒，失败再周期性重试/扫码
+                if not await self._try_awaken_875(account, "启动检测未登录"):
+                    self._logger.warning(
+                        f"账户 {account.wxid} 未登录: {status.get('message', 'unknown')}，将周期性重试"
+                    )
 
     # ------------------------------------------------------------------
     # 入站：WebSocket / HTTP 轮询
@@ -714,12 +763,15 @@ class Wechat875Adapter:
                         account.wxid = str(status["wxid"])
                         account.client.wxid = account.wxid
                     if not account.online:
-                        self._logger.warning(
-                            f"账户 {account.wxid} 未登录: {status.get('message', '')}，"
-                            f"{self.reconnect_interval}s 后重试"
-                        )
-                        await asyncio.sleep(self.reconnect_interval)
-                        continue
+                        # 掉线先尝试免扫码唤醒，失败再按重连间隔重试
+                        await self._try_awaken_875(account, "WS 未登录")
+                        if not account.online:
+                            self._logger.warning(
+                                f"账户 {account.wxid} 未登录: {status.get('message', '')}，"
+                                f"{self.reconnect_interval}s 后重试"
+                            )
+                            await asyncio.sleep(self.reconnect_interval)
+                            continue
 
                 ticket = await account.client.get_websocket_ticket_875()
                 if not ticket:
